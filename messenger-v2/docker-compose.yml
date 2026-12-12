@@ -1,0 +1,110 @@
+name: messenger-secure
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# общие настройки для всех backend-контейнеров
+x-backend: &backend
+  image: messenger-backend:1.0
+  user: "10001:10001"              # non-root
+  read_only: true                  # файловая система только для чтения
+  tmpfs: [/tmp]
+  cap_drop: [ALL]                  # убираем все Linux capabilities
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 256m                  # лимиты ресурсов
+  cpus: 0.5
+  pids_limit: 100
+  restart: unless-stopped
+  logging: *logging
+  environment:
+    DB_HOST: db
+    DB_NAME: messenger
+    DB_USER: msg_user
+    DB_PASSWORD_FILE: /run/secrets/db_password
+    API_KEY_FILE: /run/secrets/api_key
+  secrets: [db_password, api_key]
+  networks: [app_net, db_net]      # наружу порты НЕ публикуются
+  depends_on:
+    db:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=3)"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 10s
+
+services:
+  db:
+    image: postgres:16-alpine
+    user: postgres                 # non-root
+    environment:
+      POSTGRES_DB: messenger
+      POSTGRES_USER: msg_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 200
+    restart: unless-stopped
+    logging: *logging
+    networks: [db_net]             # только внутренняя сеть
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U msg_user -d messenger"]
+      interval: 5s
+      retries: 10
+
+  backend1:
+    <<: *backend
+    build: ./backend
+
+  backend2:
+    <<: *backend
+
+  backend3:
+    <<: *backend
+
+  lb:
+    image: haproxy:2.9-alpine
+    user: "99:99"                  # пользователь haproxy, non-root
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 100
+    restart: unless-stopped
+    logging: *logging
+    ports:
+      - "8443:8443"                # единственный порт, доступный снаружи (HTTPS)
+    volumes:
+      - ./lb/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ./certs/server.pem:/certs/server.pem:ro
+    depends_on:
+      backend1: {condition: service_healthy}
+      backend2: {condition: service_healthy}
+      backend3: {condition: service_healthy}
+    networks: [public, app_net]
+
+networks:
+  public: {}                       # доступна снаружи, только для lb
+  app_net:
+    internal: true                 # lb <-> backend, выхода наружу нет
+  db_net:
+    internal: true                 # backend <-> db, выхода наружу нет
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+  api_key:
+    file: ./secrets/api_key.txt
+
+volumes:
+  pgdata:
